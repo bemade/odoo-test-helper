@@ -118,12 +118,16 @@ class FakeModelLoader(object):
         self._original_registry = {}
         self._original_module_to_models = {}
         for model_name, model in self.env.registry.models.items():
-            self._original_registry[model_name] = {
+            entry = {
                 "base": model.__bases__,
                 "_fields": model._fields.copy(),
                 "_inherit_children": OrderedSet(model._inherit_children._map.keys()),
                 "_inherits_children": set(model._inherits_children),
             }
+            if hasattr(model, "_base_classes__"):  # Odoo 19 and later
+                entry["_base_classes__"] = model._base_classes__
+                entry["_inherit_module"] = dict(model._inherit_module)
+            self._original_registry[model_name] = entry
         for key in module_to_models:
             self._original_module_to_models[key] = list(module_to_models[key])
 
@@ -175,6 +179,28 @@ class FakeModelLoader(object):
             )
 
     def restore_registry(self):
+        registry = self.env.registry
+        if hasattr(registry, "_setup_models__"):  # Odoo 19 and later
+            # Model classes are rebuilt from _base_classes__ by
+            # _setup_models__ / setup_model_classes, so restoring that
+            # attribute (plus the inheritance metadata) and re-running the
+            # setup is enough -- and required, as the registry caches
+            # (field_computed, triggers, ...) are rebuilt from scratch.
+            self.env.flush_all()
+            for key, ori in self._original_registry.items():
+                model = registry[key]
+                model._base_classes__ = ori["_base_classes__"]
+                model._inherit_children = ori["_inherit_children"]
+                model._inherits_children = ori["_inherits_children"]
+                model._inherit_module = ori["_inherit_module"]
+            for name in list(registry.models):
+                if name not in self._original_registry:
+                    del registry.models[name]
+            self._clean_module_to_model()
+            with mock.patch.object(self.env.cr, "commit"):
+                registry._setup_models__(self.env.cr)
+            return
+
         for key in self._original_registry:
             ori = self._original_registry[key]
             model = self.env.registry[key]
